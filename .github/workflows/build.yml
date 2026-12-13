@@ -1,4 +1,4 @@
-name: Build Native Colab llama-server
+name: Build Native Colab T4 llama-server
 
 on:
   workflow_dispatch:
@@ -37,7 +37,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-            -DGGML_BACKEND_DL=OFF \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_CPU_ALL_VARIANTS=OFF \
             -DGGML_NATIVE=OFF \
             -DGGML_AVX=ON \
             -DGGML_AVX2=ON \
@@ -46,7 +47,8 @@ jobs:
             -DGGML_CUDA=ON \
             -DGGML_CUDA_NCCL=OFF \
             -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
-            -DCMAKE_CUDA_ARCHITECTURES="75-real;80-real;89-real" \
+            -DCMAKE_CUDA_ARCHITECTURES="75-real" \
+            -DGGML_CUDA_FA_QUANTS="q4_0-q4_0;f16-f16" \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_TOOLS=ON \
@@ -59,33 +61,37 @@ jobs:
 
       - name: Build llama-server
         run: |
-          cmake --build build --config Release --target llama-server -j $(nproc)
+          cmake --build build --config Release --target llama-server ggml-cuda ggml-cpu -j $(nproc)
 
       - name: Verify binary and embedded SASS architectures
         run: |
           ls -lh build/bin/
-          ldd build/bin/llama-server
-          ARCHS=$(cuobjdump --list-elf build/bin/libggml-cuda.so* build/bin/llama-server 2>/dev/null | grep -oE 'sm_[0-9]+' | sort -u || true)
+          ls build/bin/libggml-cuda.so* >/dev/null
+          ls build/bin/libggml-cpu.so* >/dev/null
+          LD_LIBRARY_PATH=build/bin ldd build/bin/llama-server
+          if LD_LIBRARY_PATH=build/bin ldd build/bin/llama-server | grep -q "not found"; then
+            echo "Missing shared library in llama-server!"
+            exit 1
+          fi
+          ARCHS=$(cuobjdump --list-elf build/bin/libggml-cuda.so* 2>/dev/null | grep -oE 'sm_[0-9]+' | sort -u || true)
           echo "Embedded SASS architectures:"
           echo "$ARCHS"
-          for a in sm_75 sm_80 sm_89; do
-            echo "$ARCHS" | grep -qx "$a" || { echo "Missing $a!"; exit 1; }
-          done
+          echo "$ARCHS" | grep -qx "sm_75" || { echo "Missing sm_75!"; exit 1; }
 
       - name: Package tarball
         env:
           LLAMA_TAG: ${{ github.event.inputs.tag || 'b13171' }}
         run: |
-          mkdir -p "dist/llama-${LLAMA_TAG}-native"
-          cp -a build/bin/llama-server build/bin/*.so* src/LICENSE "dist/llama-${LLAMA_TAG}-native/"
-          tar -czf "llama-${LLAMA_TAG}-colab-t4-l4-cuda12.8-x64.tar.gz" -C dist "llama-${LLAMA_TAG}-native"
-          ls -lh "llama-${LLAMA_TAG}-colab-t4-l4-cuda12.8-x64.tar.gz"
+          mkdir -p "dist/llama-${LLAMA_TAG}-t4-native"
+          cp -a build/bin/llama-server build/bin/*.so* src/LICENSE "dist/llama-${LLAMA_TAG}-t4-native/"
+          tar -czf "llama-${LLAMA_TAG}-t4-sm75-cuda12.8-x64.tar.gz" -C dist "llama-${LLAMA_TAG}-t4-native"
+          ls -lh "llama-${LLAMA_TAG}-t4-sm75-cuda12.8-x64.tar.gz"
 
       - name: Upload tarball artifact
         uses: actions/upload-artifact@v4
         with:
-          name: llama-colab-native
-          path: llama-*-colab-t4-l4-cuda12.8-x64.tar.gz
+          name: llama-colab-t4-native
+          path: llama-*-t4-sm75-cuda12.8-x64.tar.gz
 
   release:
     needs: build
@@ -96,19 +102,19 @@ jobs:
       - name: Download artifact
         uses: actions/download-artifact@v4
         with:
-          name: llama-colab-native
+          name: llama-colab-t4-native
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           LLAMA_TAG: ${{ github.event.inputs.tag || 'b13171' }}
         run: |
-          FILE="llama-${LLAMA_TAG}-colab-t4-l4-cuda12.8-x64.tar.gz"
+          FILE="llama-${LLAMA_TAG}-t4-sm75-cuda12.8-x64.tar.gz"
           ls -lh "$FILE"
           if gh release view "$LLAMA_TAG" >/dev/null 2>&1; then
             gh release upload "$LLAMA_TAG" "$FILE" --clobber
           else
             gh release create "$LLAMA_TAG" "$FILE" \
-              --title "llama.cpp ${LLAMA_TAG} (Colab T4/L4/A100 native CUDA 12.8)" \
-              --notes "Native sm_75/sm_80/sm_89 llama-server build for Google Colab"
+              --title "llama.cpp ${LLAMA_TAG} (Colab T4 native sm_75 CUDA 12.8)" \
+              --notes "Native sm_75 (75-real) + q4_0/f16 llama-server build for Google Colab Tesla T4"
           fi
