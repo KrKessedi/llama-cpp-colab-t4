@@ -111,10 +111,11 @@ jobs:
         run: |
           FILE="llama-${LLAMA_TAG}-t4-sm75-cuda12.8-x64.tar.gz"
           ls -lh "$FILE"
-          if gh release view "$LLAMA_TAG" >/dev/null 2>&1; then
-            gh release upload "$LLAMA_TAG" "$FILE" --clobber
+          if gh release view "$LLAMA_TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$LLAMA_TAG" "$FILE" -R "${{ github.repository }}" --clobber
           else
             gh release create "$LLAMA_TAG" "$FILE" \
+              -R "${{ github.repository }}" \
               --title "llama.cpp ${LLAMA_TAG} (Colab T4 native sm_75 CUDA 12.8)" \
               --notes "Native sm_75 (75-real) + q4_0/f16 llama-server build for Google Colab Tesla T4"
           fi
