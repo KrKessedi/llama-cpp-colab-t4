@@ -1,0 +1,114 @@
+name: Build Native Colab llama-server
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "llama.cpp tag to build"
+        required: true
+        default: "b13171"
+        type: string
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.2-devel-ubuntu24.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libssl-dev ca-certificates
+
+      - name: Clone llama.cpp
+        env:
+          LLAMA_TAG: ${{ github.event.inputs.tag || 'b13171' }}
+        run: |
+          git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp.git src
+
+      - name: Configure CMake
+        run: |
+          cmake -S src -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_AVX=ON \
+            -DGGML_AVX2=ON \
+            -DGGML_FMA=ON \
+            -DGGML_F16C=ON \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_NCCL=OFF \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
+            -DCMAKE_CUDA_ARCHITECTURES="75-real;80-real;89-real" \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_UI=OFF \
+            -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DGGML_RPC=OFF \
+            -DLLAMA_CONNECT=OFF \
+            -DLLAMA_OPENSSL=ON
+
+      - name: Build llama-server
+        run: |
+          cmake --build build --config Release --target llama-server -j $(nproc)
+
+      - name: Verify binary and embedded SASS architectures
+        run: |
+          ls -lh build/bin/
+          ldd build/bin/llama-server
+          ARCHS=$(cuobjdump --list-elf build/bin/libggml-cuda.so* build/bin/llama-server 2>/dev/null | grep -oE 'sm_[0-9]+' | sort -u || true)
+          echo "Embedded SASS architectures:"
+          echo "$ARCHS"
+          for a in sm_75 sm_80 sm_89; do
+            echo "$ARCHS" | grep -qx "$a" || { echo "Missing $a!"; exit 1; }
+          done
+
+      - name: Package tarball
+        env:
+          LLAMA_TAG: ${{ github.event.inputs.tag || 'b13171' }}
+        run: |
+          mkdir -p "dist/llama-${LLAMA_TAG}-native"
+          cp -a build/bin/llama-server build/bin/*.so* src/LICENSE "dist/llama-${LLAMA_TAG}-native/"
+          tar -czf "llama-${LLAMA_TAG}-colab-t4-l4-cuda12.8-x64.tar.gz" -C dist "llama-${LLAMA_TAG}-native"
+          ls -lh "llama-${LLAMA_TAG}-colab-t4-l4-cuda12.8-x64.tar.gz"
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-colab-native
+          path: llama-*-colab-t4-l4-cuda12.8-x64.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: llama-colab-native
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LLAMA_TAG: ${{ github.event.inputs.tag || 'b13171' }}
+        run: |
+          FILE="llama-${LLAMA_TAG}-colab-t4-l4-cuda12.8-x64.tar.gz"
+          ls -lh "$FILE"
+          if gh release view "$LLAMA_TAG" >/dev/null 2>&1; then
+            gh release upload "$LLAMA_TAG" "$FILE" --clobber
+          else
+            gh release create "$LLAMA_TAG" "$FILE" \
+              --title "llama.cpp ${LLAMA_TAG} (Colab T4/L4/A100 native CUDA 12.8)" \
+              --notes "Native sm_75/sm_80/sm_89 llama-server build for Google Colab"
+          fi
